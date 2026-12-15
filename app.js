@@ -1,0 +1,1189 @@
+import {
+  HandLandmarker,
+  FilesetResolver,
+  DrawingUtils
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+
+/* =====================================================================
+   GOJO SKILL - hiệu ứng chú thuật bằng cử chỉ tay (fan-made, để quay TikTok giải trí)
+   Toàn bộ JavaScript nằm trong file này. Các phần:
+   1) Cấu hình   2) Công cụ nhỏ   3) Nhận diện cử chỉ   4) Âm thanh   5) Giao diện phụ
+   6) Hiệu ứng: Xanh, Đỏ, Tím, Vô Hạn, Vô Lượng Không Xứ
+   7) Camera + AI + vòng lặp chính
+   ===================================================================== */
+
+/* ===================== 1) CẤU HÌNH ===================== */
+const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+// Nhãn Trái/Phải có thể bị ngược do camera trước. Nếu thấy sai, đổi true thành false.
+const SWAP_HANDEDNESS = true;
+
+// Các ngưỡng nhận diện cử chỉ (chỉnh ở đây nếu nhận diện chưa chuẩn)
+const GESTURE = {
+  FINGER_RATIO: 1.12, // ngón duỗi nếu đầu ngón xa cổ tay hơn khớp giữa x số này (tăng = khó duỗi hơn)
+  CROSS_TOUCH: 0.12,  // hai đầu ngón (trỏ, giữa) dính sát nhau: cách nhau < số này x cỡ lòng bàn tay
+  CROSS_GAP: 0.35,    // hai đầu ngón đã bắt chéo nhau (đảo thứ tự) và cách nhau < số này x cỡ lòng bàn tay
+  HOLD_FRAMES: 5,     // số khung hình giữ cử chỉ trước khi tính (khoảng 0,15 giây)
+  HOLD_CROSS: 8,      // riêng vắt chéo phải giữ lâu hơn một chút để khỏi bật nhầm
+  OTHER_FRAMES: 12,   // cử chỉ "khác" phải giữ lâu hơn mới làm hiệu ứng tắt
+  LOST_FRAMES: 20     // mất tay quá số khung này thì coi như đã bỏ tay xuống
+};
+
+// Thông số các chiêu
+const SKILL = {
+  DOMAIN_SECONDS: 8,    // Vô Lượng Không Xứ kéo dài bao nhiêu giây
+  DOMAIN_COOLDOWN: 2,   // nghỉ bao nhiêu giây trước khi mở lại được
+  MERGE_RANGE: 2.4,     // tay Xanh và tay Đỏ cách nhau < số này x cỡ bàn tay thì bắt đầu hợp thành Tím
+  MERGE_SECONDS: 1.0,   // giây để Xanh + Đỏ hợp thành Tím trước khi bắn
+  PURPLE_COOLDOWN: 3    // nghỉ bao nhiêu giây sau khi bắn Tím
+};
+
+const GESTURE_LABELS = {
+  none: "--", fist: "nắm tay", one: "1 ngón (Xanh)", two: "2 ngón (Đỏ)",
+  cross: "vắt chéo (Vô Lượng Không Xứ)", five: "5 ngón (Vô Hạn)", other: "khác"
+};
+
+/* ===================== 2) CÔNG CỤ NHỎ ===================== */
+const video = document.getElementById("video");
+const canvas = document.getElementById("overlay");
+const ctx = canvas.getContext("2d");
+const stageEl = document.getElementById("stage");
+const statusEl = document.getElementById("status");
+const messageEl = document.getElementById("message");
+const handEl = document.getElementById("hand");
+const gestureEl = document.getElementById("gesture");
+const captionEl = document.getElementById("caption");
+const capJp = document.getElementById("capJp");
+const capVi = document.getElementById("capVi");
+const startBtn = document.getElementById("startBtn");
+const stopBtn = document.getElementById("stopBtn");
+const recBtn = document.getElementById("recBtn");
+const soundBtn = document.getElementById("soundBtn");
+
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const rand = (a, b) => a + Math.random() * (b - a);
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+const easeInOut = (t) => t * t * (3 - 2 * t);
+
+// Tạo sẵn một "đốm sáng" mờ để vẽ nhanh hơn trên iPhone
+function makeGlowSprite(size, stops) {
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const g = c.getContext("2d");
+  const grad = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  stops.forEach(([o, col]) => grad.addColorStop(o, col));
+  g.fillStyle = grad;
+  g.fillRect(0, 0, size, size);
+  return c;
+}
+function drawSprite(sprite, x, y, radius, alpha) {
+  if (radius <= 0) return;
+  ctx.globalAlpha = clamp(alpha, 0, 1);
+  ctx.drawImage(sprite, x - radius, y - radius, radius * 2, radius * 2);
+}
+// Canvas đang bị lật gương bằng CSS, nên chữ phải lật ngược lại để đọc được
+function drawUnmirrored(fn) {
+  ctx.save();
+  ctx.translate(canvas.width, 0);
+  ctx.scale(-1, 1);
+  fn();
+  ctx.restore();
+}
+
+// Tia sét: đường gấp khúc + một nét rộng mờ (quầng sáng) + một nét mảnh sáng (lõi)
+function boltPoints(x1, y1, x2, y2, segs, jit) {
+  const pts = [{ x: x1, y: y1 }];
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len, ny = dx / len;
+  for (let i = 1; i < segs; i++) {
+    const f = i / segs;
+    const o = (Math.random() - 0.5) * 2 * jit * Math.sin(Math.PI * f);
+    pts.push({ x: x1 + dx * f + nx * o, y: y1 + dy * f + ny * o });
+  }
+  pts.push({ x: x2, y: y2 });
+  return pts;
+}
+function strokeBolt(pts, hue, width, alpha) {
+  ctx.globalAlpha = 1;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.strokeStyle = `hsla(${hue},100%,60%,${alpha * 0.35})`;
+  ctx.lineWidth = width * 3.5;
+  ctx.stroke();
+  ctx.strokeStyle = `hsla(${hue},100%,92%,${alpha})`;
+  ctx.lineWidth = width;
+  ctx.stroke();
+}
+
+// "Thấu kính": phóng to (zoom > 1) hoặc thu nhỏ (zoom < 1) hình camera trong một vòng tròn
+function drawVideoZoom(cx, cy, R, zoom) {
+  const W = canvas.width, H = canvas.height;
+  const sw = (2 * R) / zoom;
+  const sx = cx - sw / 2, sy = cy - sw / 2;
+  const dx = cx - R, dy = cy - R, dw = 2 * R;
+  const x0 = Math.max(0, sx), y0 = Math.max(0, sy);
+  const x1 = Math.min(W, sx + sw), y1 = Math.min(H, sy + sw);
+  if (x1 <= x0 || y1 <= y0) return;
+  const fx0 = (x0 - sx) / sw, fy0 = (y0 - sy) / sw, fx1 = (x1 - sx) / sw, fy1 = (y1 - sy) / sw;
+  ctx.drawImage(video, x0, y0, x1 - x0, y1 - y0, dx + fx0 * dw, dy + fy0 * dw, (fx1 - fx0) * dw, (fy1 - fy0) * dw);
+}
+function lens(cx, cy, R, zoom, rim) {
+  if (R < 4) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, 6.283);
+  ctx.clip();
+  drawVideoZoom(cx, cy, R, zoom);
+  ctx.restore();
+  ctx.save();
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = Math.max(1.5, R * 0.02);
+  ctx.strokeStyle = rim;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, 6.283);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* ===================== 3) NHẬN DIỆN CỬ CHỈ ===================== */
+function analyzeHand(landmarks) {
+  const p = landmarks.map((l) => ({ x: l.x * canvas.width, y: l.y * canvas.height }));
+  const palmSize = dist(p[0], p[9]) || 1;
+  const pairs = [[8, 6], [12, 10], [16, 14], [20, 18]];
+  // ext = [trỏ, giữa, áp út, út] có đang duỗi không
+  const ext = pairs.map(([tip, pip]) => dist(p[0], p[tip]) > dist(p[0], p[pip]) * GESTURE.FINGER_RATIO);
+  const count = ext.filter(Boolean).length;
+
+  // vắt chéo: trỏ + giữa duỗi, hai đầu ngón dính sát nhau (hoặc đã bắt chéo)
+  const tipGap = dist(p[8], p[12]) / palmSize;
+  // "đảo thứ tự": đầu ngón trỏ nằm sang phía bên kia ngón giữa so với lúc ở gốc ngón
+  const ax = p[9].x - p[0].x, ay = p[9].y - p[0].y, al = Math.hypot(ax, ay) || 1;
+  const side = (q) => (ax * (q.y - p[0].y) - ay * (q.x - p[0].x)) / al;
+  const reversed = (side(p[8]) - side(p[12])) * (side(p[5]) - side(p[9])) < 0;
+  const crossed = ext[0] && ext[1] && !ext[2] && !ext[3] &&
+    (tipGap < GESTURE.CROSS_TOUCH || (reversed && tipGap < GESTURE.CROSS_GAP));
+
+  let name = "other";
+  if (crossed) name = "cross";
+  else if (count === 0) name = "fist";
+  else if (count === 1 && ext[0]) name = "one";
+  else if (count === 2 && ext[0] && ext[1]) name = "two";
+  else if (count === 4) name = "five";
+
+  const ids = [0, 5, 9, 13, 17];
+  const center = {
+    x: ids.reduce((s, i) => s + p[i].x, 0) / ids.length,
+    y: ids.reduce((s, i) => s + p[i].y, 0) / ids.length
+  };
+  let dx = p[8].x - p[5].x, dy = p[8].y - p[5].y;
+  const len = Math.hypot(dx, dy) || 1;
+  dx /= len; dy /= len;
+
+  return {
+    name, count, tipGap, center, palmSize,
+    tip: p[8],                                          // đầu ngón trỏ
+    mid: { x: (p[8].x + p[12].x) / 2, y: (p[8].y + p[12].y) / 2 }, // giữa hai đầu ngón (trỏ + giữa)
+    dir: { x: dx, y: dy },                              // hướng ngón trỏ
+    points: p
+  };
+}
+
+// Giữ cử chỉ ổn định vài khung hình để tránh nhấp nháy
+function createGestureTracker() {
+  let stable = "none", candidate = "none", candCount = 0, lost = 0;
+  return {
+    update(name) {
+      const prev = stable;
+      if (name === null) {
+        lost++;
+        candidate = "none";
+        candCount = 0;
+        if (lost > GESTURE.LOST_FRAMES) stable = "none";
+      } else {
+        lost = 0;
+        if (name === candidate) candCount++;
+        else { candidate = name; candCount = 1; }
+        const need = name === "other" ? GESTURE.OTHER_FRAMES : name === "cross" ? GESTURE.HOLD_CROSS : GESTURE.HOLD_FRAMES;
+        if (candCount >= need) stable = name;
+      }
+      return { stable, prev, changed: stable !== prev };
+    },
+    reset() { stable = "none"; candidate = "none"; candCount = 0; lost = 0; },
+    get stable() { return stable; }
+  };
+}
+
+/* ===================== 4) ÂM THANH (tạo bằng WebAudio, không cần file) ===================== */
+const sfx = (() => {
+  let ac = null, master = null, noiseBuf = null, muted = false;
+
+  function init() {
+    if (ac) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      ac = new AC();
+      master = ac.createGain();
+      master.gain.value = muted ? 0 : 0.8;
+      master.connect(ac.destination);
+      const len = ac.sampleRate;
+      noiseBuf = ac.createBuffer(1, len, ac.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) {
+      console.warn("Không bật được âm thanh:", e);
+      ac = null;
+    }
+  }
+  function ready() {
+    if (!ac) return false;
+    if (ac.state === "suspended") ac.resume();
+    return true;
+  }
+  function tone(type, f0, f1, dur, vol, delay = 0) {
+    try {
+      if (!ready()) return;
+      const t = ac.currentTime + delay;
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(f0, t);
+      o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), t + dur);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + Math.min(0.06, dur / 3));
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(master);
+      o.start(t); o.stop(t + dur + 0.05);
+    } catch (e) { console.warn(e); }
+  }
+  function noise(dur, vol, f0, f1, delay = 0, q = 1) {
+    try {
+      if (!ready()) return;
+      const t = ac.currentTime + delay;
+      const s = ac.createBufferSource();
+      s.buffer = noiseBuf; s.loop = true;
+      const f = ac.createBiquadFilter();
+      f.type = "bandpass"; f.Q.value = q;
+      f.frequency.setValueAtTime(f0, t);
+      f.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+      const g = ac.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + Math.min(0.08, dur / 3));
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      s.connect(f); f.connect(g); g.connect(master);
+      s.start(t); s.stop(t + dur + 0.05);
+    } catch (e) { console.warn(e); }
+  }
+
+  return {
+    init,
+    setMuted(m) { muted = m; if (master) master.gain.value = m ? 0 : 0.8; },
+    blue() { tone("sine", 120, 520, 1.0, 0.25); tone("triangle", 240, 1040, 1.0, 0.07); noise(0.9, 0.1, 300, 3000, 0, 2); },
+    red() { noise(0.5, 0.3, 2500, 200, 0, 1.5); tone("sawtooth", 300, 60, 0.5, 0.14); },
+    infinity() { tone("sine", 660, 880, 1.2, 0.12); tone("sine", 990, 1320, 1.2, 0.06, 0.05); },
+    purple() {
+      tone("sine", 80, 600, 1.0, 0.3); noise(1.0, 0.2, 200, 4000, 0, 1);
+      tone("sine", 70, 25, 1.6, 0.8, 1.0); noise(1.4, 0.5, 1200, 60, 1.0, 0.8);
+    },
+    domain() {
+      noise(0.8, 0.35, 200, 6000, 0, 1);
+      tone("sine", 90, 30, 1.5, 0.9, 0.8); noise(1.2, 0.5, 3000, 80, 0.8, 0.7);
+      tone("sine", 50, 50.5, 7, 0.3, 0.9); tone("sawtooth", 100, 100.4, 7, 0.04, 0.9);
+      tone("sine", 1200, 1230, 6, 0.025, 1.2);
+    }
+  };
+})();
+
+/* ===================== 5) GIAO DIỆN PHỤ: chữ tên chiêu, rung, chớp ===================== */
+let captionTimer = 0;
+function showCaption(jp, vi, seconds, theme) {
+  capJp.textContent = jp;
+  capVi.textContent = vi;
+  captionEl.className = "caption " + theme;
+  void captionEl.offsetWidth; // để hiệu ứng chạy lại từ đầu
+  captionEl.classList.add("show");
+  clearTimeout(captionTimer);
+  captionTimer = setTimeout(() => captionEl.classList.remove("show"), seconds * 1000);
+}
+function shakeScreen() {
+  stageEl.classList.add("shake");
+  setTimeout(() => stageEl.classList.remove("shake"), 600);
+}
+function invertFlash() {
+  stageEl.classList.add("invert");
+  setTimeout(() => stageEl.classList.remove("invert"), 140);
+}
+
+/* ===================== 6a) CHIÊU XANH (Lapse): lực hút - 1 ngón ===================== */
+function createBlueOrb() {
+  const core = makeGlowSprite(128, [
+    [0, "rgba(255,255,255,1)"], [0.18, "rgba(190,235,255,0.95)"],
+    [0.5, "rgba(40,140,255,0.55)"], [1, "rgba(0,50,220,0)"]
+  ]);
+  const dot = makeGlowSprite(32, [[0, "rgba(255,255,255,1)"], [1, "rgba(120,200,255,0)"]]);
+  let power = 0, active = false, info = null, x = 0, y = 0, r = 0, init = false;
+  let parts = [], acc = 0, pull = null, pullK = 0;
+
+  return {
+    setHand(i) { if (i) info = i; },
+    setActive(on) { active = on; },
+    setPull(p, k) { pull = p; pullK = k; },
+    get x() { return pull ? lerp(x, pull.x, pullK) : x; },
+    get y() { return pull ? lerp(y, pull.y, pullK) : y; },
+    get power() { return power; },
+    reset() { power = 0; active = false; info = null; init = false; parts = []; pull = null; pullK = 0; },
+
+    draw(now, dt) {
+      power = active ? Math.min(1, power + dt / 0.9) : Math.max(0, power - dt * 2.5);
+      if (power <= 0.01 || !info) { if (power <= 0.01) init = false; return; }
+      const u = info.palmSize;
+      r = u * 0.5 * easeInOut(power);
+      const ax = info.tip.x + info.dir.x * (r * 1.1 + u * 0.15);
+      const ay = info.tip.y + info.dir.y * (r * 1.1 + u * 0.15);
+      if (!init) { x = ax; y = ay; init = true; }
+      else { x += (ax - x) * 0.4; y += (ay - y) * 0.4; }
+      const cx = this.x, cy = this.y;
+
+      lens(cx, cy, r * 2.1, 1.45, `rgba(160,215,255,${0.45 * power})`);
+
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      drawSprite(core, cx, cy, r * 3.0, 0.8 * power);
+      drawSprite(core, cx, cy, r * 1.25, power);
+
+      // các nhánh xoáy ốc và vành xoay
+      const rot = now / 500;
+      ctx.lineCap = "round";
+      ctx.lineWidth = Math.max(1.5, r * 0.07);
+      for (let k = 0; k < 4; k++) {
+        ctx.beginPath();
+        for (let s = 0; s <= 14; s++) {
+          const f = s / 14;
+          const a = rot * (1 + 0.2 * k) + k * 1.5708 + f * 4.2;
+          const rad = r * (0.15 + 0.95 * f);
+          const px = cx + Math.cos(a) * rad, py = cy + Math.sin(a) * rad;
+          if (s) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+        }
+        ctx.strokeStyle = `hsla(205,100%,78%,${0.55 * power})`;
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, r * 1.35, r * 0.42, rot * 0.6, 0, 6.283);
+      ctx.strokeStyle = `hsla(200,100%,85%,${0.7 * power})`;
+      ctx.lineWidth = Math.max(1.5, r * 0.05);
+      ctx.stroke();
+
+      // hạt bị hút xoáy vào tâm
+      acc += 70 * dt;
+      while (acc >= 1) { acc--; parts.push({ a: rand(0, 6.283), d: r * rand(1.8, 4.2), s: rand(0.04, 0.09) }); }
+      for (const p of parts) {
+        p.a += dt * (2 + (6 * r) / Math.max(p.d, 1));
+        p.d -= dt * (r * 1.2 + p.d * 1.0);
+      }
+      parts = parts.filter((p) => p.d > r * 0.3);
+      for (const p of parts) drawSprite(dot, cx + Math.cos(p.a) * p.d, cy + Math.sin(p.a) * p.d, r * p.s * 2.2, power * 0.9);
+      ctx.restore();
+    }
+  };
+}
+
+/* ===================== 6b) CHIÊU ĐỎ (Reversal): lực đẩy - 2 ngón ===================== */
+function createRedOrb() {
+  const core = makeGlowSprite(128, [
+    [0, "rgba(255,255,255,1)"], [0.16, "rgba(255,220,170,0.95)"],
+    [0.45, "rgba(255,50,40,0.6)"], [1, "rgba(150,0,20,0)"]
+  ]);
+  let power = 0, active = false, info = null, x = 0, y = 0, r = 0, init = false;
+  let rings = [], ringAcc = 0, parts = [], acc = 0, pull = null, pullK = 0;
+
+  return {
+    setHand(i) { if (i) info = i; },
+    setActive(on) { active = on; },
+    setPull(p, k) { pull = p; pullK = k; },
+    get x() { return pull ? lerp(x, pull.x, pullK) : x; },
+    get y() { return pull ? lerp(y, pull.y, pullK) : y; },
+    get power() { return power; },
+    reset() { power = 0; active = false; info = null; init = false; rings = []; parts = []; pull = null; pullK = 0; },
+
+    draw(now, dt) {
+      power = active ? Math.min(1, power + dt / 0.7) : Math.max(0, power - dt * 2.5);
+      if (power <= 0.01 || !info) { if (power <= 0.01) init = false; return; }
+      const u = info.palmSize;
+      r = u * 0.5 * easeInOut(power);
+      const ax = info.mid.x + info.dir.x * (r * 1.0 + u * 0.2);
+      const ay = info.mid.y + info.dir.y * (r * 1.0 + u * 0.2);
+      if (!init) { x = ax; y = ay; init = true; }
+      else { x += (ax - x) * 0.4; y += (ay - y) * 0.4; }
+      const cx = this.x, cy = this.y;
+
+      lens(cx, cy, r * 2.2, 0.8, `rgba(255,120,120,${0.45 * power})`);
+
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      const flick = 0.9 + 0.1 * Math.sin(now / 45);
+      drawSprite(core, cx, cy, r * 3.2 * flick, 0.8 * power);
+      drawSprite(core, cx, cy, r * 1.2, power);
+
+      // gai lửa quanh quả cầu
+      const w = Math.max(1.5, r * 0.05);
+      for (let i = 0; i < 12; i++) {
+        const a = (i / 12) * 6.283 + rand(-0.12, 0.12);
+        const l = r * rand(1.1, 1.9);
+        strokeBolt(boltPoints(cx + Math.cos(a) * r * 0.7, cy + Math.sin(a) * r * 0.7,
+          cx + Math.cos(a) * l, cy + Math.sin(a) * l, 3, r * 0.06), rand(0, 25), w, 0.8 * power);
+      }
+
+      // sóng đẩy lan ra ngoài
+      ringAcc += dt;
+      if (ringAcc > 0.5) { ringAcc = 0; rings.push({ age: 0 }); }
+      ctx.lineWidth = 2;
+      for (const g of rings) {
+        g.age += dt;
+        const f = g.age / 0.8;
+        if (f >= 1) continue;
+        ctx.globalAlpha = (1 - f) * power;
+        ctx.strokeStyle = "rgb(255,110,110)";
+        ctx.lineWidth = Math.max(1.5, r * 0.1 * (1 - f));
+        ctx.beginPath();
+        ctx.arc(cx, cy, r * (1 + f * 2.6), 0, 6.283);
+        ctx.stroke();
+      }
+      rings = rings.filter((g) => g.age < 0.8);
+
+      // tia lửa bị đẩy văng ra
+      acc += 60 * dt;
+      while (acc >= 1) {
+        acc--;
+        const a = rand(0, 6.283), s = r * rand(2, 5);
+        parts.push({ x: cx + Math.cos(a) * r * 0.8, y: cy + Math.sin(a) * r * 0.8, vx: Math.cos(a) * s, vy: Math.sin(a) * s, age: 0 });
+      }
+      for (const p of parts) {
+        p.age += dt; p.x += p.vx * dt; p.y += p.vy * dt;
+        strokeBolt([{ x: p.x - p.vx * 0.05, y: p.y - p.vy * 0.05 }, { x: p.x, y: p.y }], rand(5, 30), w, (1 - p.age / 0.6) * power);
+      }
+      parts = parts.filter((p) => p.age < 0.6);
+      ctx.restore();
+    }
+  };
+}
+
+/* ===================== 6c) CHIÊU TÍM (Hollow Purple): Xanh + Đỏ hợp lại - 2 tay ===================== */
+function createPurple(hooks) {
+  const glow = makeGlowSprite(128, [
+    [0, "rgba(255,255,255,1)"], [0.2, "rgba(230,190,255,0.9)"],
+    [0.5, "rgba(140,60,255,0.5)"], [1, "rgba(60,0,160,0)"]
+  ]);
+  let state = "idle", start = 0, cooldownUntil = 0, lastP = 0, unit = 80;
+  const M = { x: 0, y: 0 };
+
+  function orb(x, y, r, now, power) {
+    lens(x, y, r * 2.3, 1.7, `rgba(210,160,255,${0.5 * power})`);
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    drawSprite(glow, x, y, r * 3.2, 0.8 * power);
+    ctx.restore();
+    // lõi tối, viền tím sáng
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(10,0,25,${0.95 * power})`);
+    g.addColorStop(0.7, `rgba(120,40,220,${0.9 * power})`);
+    g.addColorStop(0.95, `rgba(230,180,255,${power})`);
+    g.addColorStop(1, "rgba(230,180,255,0)");
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, 6.283);
+    ctx.fill();
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const w = Math.max(1.5, r * 0.04);
+    for (let i = 0; i < 8; i++) {
+      const a = rand(0, 6.283), l = r * rand(0.3, 0.9);
+      strokeBolt(boltPoints(x + Math.cos(a) * r, y + Math.sin(a) * r, x + Math.cos(a) * (r + l), y + Math.sin(a) * (r + l), 5, l * 0.18), rand(265, 295), w, 0.9 * power);
+    }
+    ctx.restore();
+  }
+
+  return {
+    get busy() { return state !== "idle"; },
+    get merging() { return state === "merge"; },
+    get firing() { return state === "fire"; },
+    get pullK() { return state === "merge" ? lastP : 0; },
+    get pull() { return M; },
+    reset() { state = "idle"; lastP = 0; },
+
+    // pair = { d, mx, my, unit } hoặc null nếu chưa đủ 1 tay Xanh + 1 tay Đỏ
+    update(now, pair) {
+      if (state === "idle") {
+        if (pair && now >= cooldownUntil && pair.d < pair.unit * SKILL.MERGE_RANGE) {
+          state = "merge"; start = now; lastP = 0;
+          hooks.onMerge();
+        }
+      } else if (state === "merge") {
+        if (!pair || pair.d > pair.unit * SKILL.MERGE_RANGE * 1.8) { state = "idle"; lastP = 0; return; }
+        M.x = pair.mx; M.y = pair.my; unit = pair.unit;
+        const p = (now - start) / 1000 / SKILL.MERGE_SECONDS;
+        lastP = clamp(p, 0, 1);
+        if (p >= 1) { state = "fire"; start = now; hooks.onFire(); }
+      }
+    },
+
+    draw(now, dt) {
+      if (state === "merge") {
+        orb(M.x, M.y, unit * (0.25 + 0.7 * easeInOut(lastP)), now, clamp(lastP * 2, 0, 1));
+      } else if (state === "fire") {
+        const t = (now - start) / 1000;
+        if (t > 2.4) { state = "idle"; cooldownUntil = now + SKILL.PURPLE_COOLDOWN * 1000; return; }
+        const W = canvas.width, H = canvas.height;
+        const maxR = Math.hypot(W, H) * 0.85;
+        const pr = clamp(t / 0.9, 0, 1);
+        const R = lerp(unit * 0.95, maxR, easeOutCubic(pr));
+        const fade = t < 0.9 ? 1 : clamp(1 - (t - 0.9) / 1.5, 0, 1);
+
+        // vùng "xóa sạch": tối ở giữa, viền tím
+        const g = ctx.createRadialGradient(M.x, M.y, R * 0.2, M.x, M.y, R);
+        g.addColorStop(0, `rgba(8,0,20,${0.92 * fade})`);
+        g.addColorStop(0.8, `rgba(40,0,90,${0.8 * fade})`);
+        g.addColorStop(1, `rgba(160,90,255,${0.5 * fade})`);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(M.x, M.y, R, 0, 6.283);
+        ctx.fill();
+
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        if (t < 0.25) {
+          ctx.globalAlpha = 0.85 * (1 - t / 0.25);
+          ctx.fillStyle = "rgb(235,215,255)";
+          ctx.fillRect(0, 0, W, H);
+        }
+        ctx.globalAlpha = 0.9 * fade;
+        ctx.strokeStyle = "hsl(280,100%,85%)";
+        ctx.lineWidth = Math.max(3, unit * 0.25 * (1 - pr * 0.7));
+        ctx.beginPath();
+        ctx.arc(M.x, M.y, R, 0, 6.283);
+        ctx.stroke();
+        ctx.strokeStyle = "rgb(255,255,255)";
+        ctx.lineWidth = Math.max(1.5, unit * 0.06);
+        ctx.stroke();
+        for (let i = 0; i < 20; i++) {
+          const a = rand(0, 6.283), l = R * rand(0.04, 0.14);
+          strokeBolt(boltPoints(M.x + Math.cos(a) * R * 0.92, M.y + Math.sin(a) * R * 0.92,
+            M.x + Math.cos(a) * (R * 0.92 + l), M.y + Math.sin(a) * (R * 0.92 + l), 4, l * 0.2),
+            rand(265, 295), Math.max(2, unit * 0.04), fade);
+        }
+        ctx.restore();
+      }
+    }
+  };
+}
+
+/* ===================== 6d) VÔ HẠN (Infinity): lá chắn quanh tay - 5 ngón ===================== */
+function createInfinity() {
+  const dot = makeGlowSprite(32, [[0, "rgba(255,255,255,1)"], [1, "rgba(120,180,255,0)"]]);
+  let power = 0, active = false, info = null;
+
+  function hex(cx, cy, R, rot) {
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const a = rot + (i * Math.PI) / 3;
+      const px = cx + Math.cos(a) * R, py = cy + Math.sin(a) * R;
+      if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+    }
+    ctx.closePath();
+    ctx.stroke();
+  }
+
+  return {
+    setHand(i) { if (i) info = i; },
+    setActive(on) { active = on; },
+    reset() { power = 0; active = false; info = null; },
+
+    draw(now, dt) {
+      power = active ? Math.min(1, power + dt / 0.6) : Math.max(0, power - dt * 2);
+      if (power <= 0.01 || !info) return;
+      const u = info.palmSize, cx = info.center.x, cy = info.center.y;
+      const R = u * (1.7 + 0.08 * Math.sin(now / 300)) * easeOutCubic(power);
+
+      lens(cx, cy, R, 1.12, `rgba(150,200,255,${0.35 * power})`);
+
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      const g = ctx.createRadialGradient(cx, cy, R * 0.3, cx, cy, R);
+      g.addColorStop(0, "rgba(120,180,255,0)");
+      g.addColorStop(1, `rgba(120,180,255,${0.28 * power})`);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, 0, 6.283);
+      ctx.fill();
+
+      const t = now / 1000;
+      ctx.lineJoin = "round";
+      ctx.lineWidth = Math.max(1.5, u * 0.03);
+      ctx.strokeStyle = `hsla(210,100%,80%,${0.85 * power})`;
+      hex(cx, cy, R, t * 0.4);
+      ctx.strokeStyle = `hsla(200,100%,75%,${0.6 * power})`;
+      hex(cx, cy, R * 0.82, -t * 0.55);
+      ctx.strokeStyle = `hsla(220,100%,85%,${0.45 * power})`;
+      hex(cx, cy, R * 0.64, t * 0.3);
+
+      // sóng gợn lan ra
+      const f = (t % 1.1) / 1.1;
+      ctx.strokeStyle = `hsla(205,100%,85%,${(1 - f) * 0.7 * power})`;
+      ctx.lineWidth = Math.max(1.5, u * 0.04 * (1 - f));
+      ctx.beginPath();
+      ctx.arc(cx, cy, R * (0.4 + 0.85 * f), 0, 6.283);
+      ctx.stroke();
+
+      // các đốm sáng bay quanh lá chắn
+      for (let i = 0; i < 10; i++) {
+        const a = t * (0.6 + (i % 3) * 0.2) + i * 0.63;
+        const rr = R * (0.7 + 0.3 * Math.sin(t * 2 + i));
+        drawSprite(dot, cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, u * 0.1, 0.8 * power);
+      }
+      ctx.restore();
+    }
+  };
+}
+
+/* ===================== 6e) VÔ LƯỢNG KHÔNG XỨ (Domain Expansion): vắt chéo ngón ===================== */
+function createDomain(hooks) {
+  const D = SKILL.DOMAIN_SECONDS;
+  const CHARS = Array.from("無量空処0123456789ABCDEF∞◇アイウエオカキクケコ01");
+  const halo = makeGlowSprite(128, [
+    [0, "rgba(160,220,255,0.9)"], [0.4, "rgba(60,140,255,0.35)"], [1, "rgba(0,60,200,0)"]
+  ]);
+
+  let active = false, start = 0, opened = false, hand = null;
+  let stars = [], cols = [], nextGlitch = 0, glitchUntil = 0, endFlash = 0;
+
+  function init() {
+    stars = [];
+    for (let i = 0; i < 180; i++) {
+      stars.push({ a: rand(0, 6.283), z: rand(0.05, 1), hue: Math.random() < 0.7 ? rand(185, 215) : rand(260, 290), sp: rand(0.6, 1.4) });
+    }
+    const colW = Math.max(26, canvas.width / 16);
+    cols = [];
+    for (let i = 0; i < Math.ceil(canvas.width / colW); i++) {
+      cols.push({ y: rand(-canvas.height, 0), speed: rand(180, 420) * (canvas.height / 1000), len: 8 + Math.floor(rand(0, 8)) });
+    }
+    cols.colW = colW;
+  }
+
+  return {
+    get active() { return active; },
+    setHand(i) { if (i) hand = i; },
+    start(now, info) {
+      if (active) return false;
+      active = true; start = now; opened = false; hand = info || hand;
+      init();
+      return true;
+    },
+    reset() { active = false; endFlash = 0; opened = false; },
+
+    draw(now, dt) {
+      const W = canvas.width, H = canvas.height;
+
+      if (endFlash > 0) {
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = endFlash;
+        ctx.fillStyle = "rgb(255,255,255)";
+        ctx.fillRect(0, 0, W, H);
+        ctx.restore();
+        endFlash = Math.max(0, endFlash - dt * 2);
+      }
+      if (!active) return;
+
+      const t = (now - start) / 1000;
+      const hx = hand ? hand.center.x : W / 2, hy = hand ? hand.center.y : H / 2;
+      const u = hand ? hand.palmSize : Math.min(W, H) * 0.2;
+
+      if (t >= D) { active = false; endFlash = 1; hooks.onEnd(now); return; }
+
+      // ---- giai đoạn tụ lực (0 - 0.8 giây) ----
+      if (t < 0.8) {
+        const k = t / 0.8;
+        ctx.save();
+        ctx.fillStyle = `rgba(0,5,25,${0.5 * k})`;
+        ctx.fillRect(0, 0, W, H);
+        ctx.globalCompositeOperation = "lighter";
+        ctx.strokeStyle = "rgb(200,230,255)";
+        for (let i = 0; i < 3; i++) {
+          const f = (k + i / 3) % 1;
+          ctx.globalAlpha = (1 - f) * 0.8;
+          ctx.lineWidth = Math.max(1.5, u * 0.05);
+          ctx.beginPath();
+          ctx.arc(hx, hy, u * (4 - 3.4 * f), 0, 6.283);
+          ctx.stroke();
+        }
+        ctx.restore();
+        return;
+      }
+
+      // ---- chớp mở lãnh địa ----
+      if (!opened) { opened = true; hooks.onOpen(); }
+      const k = easeOutCubic(clamp((t - 0.8) / 0.6, 0, 1));
+      const c = clamp((t - (D - 1)) / 1, 0, 1); // 0 -> 1 ở giây cuối: lãnh địa sụp lại
+      const vis = k * (1 - c * 0.6);
+
+      // 1) phủ tối, chỉ chừa vùng sáng quanh bàn tay
+      const bg = ctx.createRadialGradient(hx, hy, u * 1.2, hx, hy, Math.max(W, H) * 0.9);
+      bg.addColorStop(0, "rgba(5,10,40,0)");
+      bg.addColorStop(0.35, `rgba(5,10,40,${0.7 * k})`);
+      bg.addColorStop(1, `rgba(2,3,15,${0.93 * k})`);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+
+      // 2) đường hầm sao: các vệt sáng lao từ tâm ra rìa (giây cuối thì hút ngược vào)
+      const cx = W / 2, cy = H / 2, maxR = Math.hypot(W, H) * 0.6;
+      const dir = c > 0.05 ? -1 : 1;
+      for (const s of stars) {
+        const dz = dt * 0.55 * s.sp * dir;
+        s.z -= dz;
+        if (s.z <= 0.02) s.z = 1;
+        if (s.z > 1) s.z = 0.05;
+        const r0 = (maxR * 0.03) / (s.z + dz), r1 = (maxR * 0.03) / s.z;
+        if (r1 > maxR * 1.2) { s.z = 1; continue; }
+        const ca = Math.cos(s.a), sa = Math.sin(s.a);
+        ctx.strokeStyle = `hsla(${s.hue},100%,80%,${Math.min(1, (1 - s.z) * 1.5 + 0.1) * vis})`;
+        ctx.lineWidth = 0.6 + 2.2 * (1 - s.z);
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(cx + ca * r0, cy + sa * r0);
+        ctx.lineTo(cx + ca * r1, cy + sa * r1);
+        ctx.stroke();
+      }
+
+      // 3) vòng HUD xoay quanh tâm
+      ctx.lineWidth = Math.max(1.5, W * 0.004);
+      [[0.22, 0.6, 8], [0.3, -0.4, 14], [0.4, 0.25, 20]].forEach(([rr, spd, gap], i) => {
+        ctx.setLineDash([gap, gap * 1.8]);
+        ctx.lineDashOffset = -now * 0.02 * spd * 10;
+        ctx.strokeStyle = `hsla(${195 + i * 25},100%,75%,${0.5 * vis})`;
+        ctx.beginPath();
+        ctx.arc(cx, cy, W * rr * (1 - c * 0.7), 0, 6.283);
+        ctx.stroke();
+      });
+      ctx.setLineDash([]);
+
+      // 4) vầng sáng quanh bàn tay
+      drawSprite(halo, hx, hy, u * 2.6, 0.8 * vis);
+      ctx.restore();
+
+      // 5) mưa ký tự (chữ, số) chạy xuống - vẽ lật lại cho đọc đúng chiều
+      drawUnmirrored(() => {
+        const colW = cols.colW, lineH = colW * 0.85;
+        ctx.font = `bold ${lineH}px monospace`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        cols.forEach((col, i) => {
+          col.y += col.speed * dt;
+          if (col.y - col.len * lineH > H) { col.y = rand(-H * 0.3, 0); col.speed = rand(180, 420) * (H / 1000); }
+          for (let j = 0; j < col.len; j++) {
+            const y = col.y - j * lineH;
+            if (y < -lineH || y > H + lineH) continue;
+            const ch = CHARS[(Math.floor(now / 90) + i * 7 + j * 3) % CHARS.length];
+            const a = (1 - j / col.len) * 0.6 * vis;
+            ctx.fillStyle = j === 0 ? `rgba(220,255,255,${a})` : `hsla(190,100%,65%,${a})`;
+            ctx.fillText(ch, i * colW + colW / 2, y);
+          }
+        });
+      });
+
+      // 6) nhiễu hình: vài dải camera bị lệch ngang
+      if (now > nextGlitch) { glitchUntil = now + 120; nextGlitch = now + rand(300, 800); }
+      if (now < glitchUntil) {
+        for (let i = 0; i < 4; i++) {
+          const y = rand(0, H - 60), h = rand(12, 50), dx = rand(-0.06, 0.06) * W;
+          ctx.save();
+          ctx.globalAlpha = 0.7 * k;
+          ctx.drawImage(video, 0, y, W, h, dx, y, W, h);
+          ctx.restore();
+        }
+      }
+
+      // 7) giây cuối: màn hình khép lại như mống mắt
+      if (c > 0) {
+        ctx.save();
+        ctx.fillStyle = `rgba(0,0,0,${0.95 * c})`;
+        ctx.beginPath();
+        ctx.rect(0, 0, W, H);
+        ctx.arc(cx, cy, Math.max(1, maxR * (1 - c)), 0, 6.283, true);
+        ctx.fill("evenodd");
+        ctx.restore();
+      }
+    }
+  };
+}
+
+/* ===================== 7) CAMERA + AI + VÒNG LẶP CHÍNH ===================== */
+let stream = null;
+let handLandmarker = null;
+let modelError = false;
+let running = false;
+let rafId = null;
+let lastVideoTime = -1;
+let lastRender = performance.now();
+let lastMsg = "";
+let domainCooldownUntil = 0;
+let lastTapTime = 0;
+
+// 2 "ô" tay: ô 0 = tay bên TRÁI màn hình, ô 1 = tay bên PHẢI màn hình
+function makeSlot() {
+  return {
+    tracker: createGestureTracker(),
+    info: null,
+    landmarks: null,
+    lastX: null,
+    blue: createBlueOrb(),
+    red: createRedOrb(),
+    inf: createInfinity()
+  };
+}
+const slots = [makeSlot(), makeSlot()];
+
+const domain = createDomain({
+  onOpen: () => {
+    invertFlash();
+    shakeScreen();
+    showCaption("領域展開　無量空処", "Vô Lượng Không Xứ", 4.5, "void");
+  },
+  onEnd: (now) => { domainCooldownUntil = now + SKILL.DOMAIN_COOLDOWN * 1000; }
+});
+const purple = createPurple({
+  onMerge: () => sfx.purple(),
+  onFire: () => {
+    shakeScreen();
+    showCaption("茈", "Tím — Hollow Purple", 3, "purple");
+  }
+});
+const drawingUtils = new DrawingUtils(ctx);
+
+function setStatus(kind, text) {
+  statusEl.className = "badge " + kind;
+  statusEl.textContent = text;
+}
+function setMessage(text) {
+  messageEl.textContent = text;
+  lastMsg = text;
+}
+
+function stateMessage() {
+  const st = slots.map((s) => s.tracker.stable);
+  let msg;
+  if (domain.active) msg = "Vô Lượng Không Xứ đang mở...";
+  else if (purple.busy) msg = "Hollow Purple!";
+  else if (st.includes("one") && st.includes("two")) msg = "Xanh + Đỏ: đưa hai tay lại gần nhau để hợp thành Tím.";
+  else if (st.includes("cross")) msg = "Giữ vắt chéo ngón để mở Vô Lượng Không Xứ.";
+  else if (st.includes("one")) msg = "Xanh (Lapse): lực hút.";
+  else if (st.includes("two")) msg = "Đỏ (Reversal): lực đẩy.";
+  else if (st.includes("five")) msg = "Vô Hạn: lá chắn quanh bàn tay.";
+  else msg = "Thử: 1 ngón = Xanh, 2 ngón = Đỏ, vắt chéo = Vô Lượng Không Xứ, 5 ngón = Vô Hạn.";
+  if (msg !== lastMsg) setMessage(msg);
+}
+
+/* ---------- Tải mô hình AI ---------- */
+async function loadModel() {
+  setStatus("loading", "Đang tải mô hình AI...");
+  try {
+    const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+    const makeOptions = (delegate) => ({
+      baseOptions: { modelAssetPath: MODEL_URL, delegate },
+      runningMode: "VIDEO",
+      numHands: 2 // quét cả hai tay
+    });
+    try {
+      handLandmarker = await HandLandmarker.createFromOptions(fileset, makeOptions("GPU"));
+    } catch (gpuErr) {
+      console.warn("GPU lỗi, chuyển sang CPU:", gpuErr);
+      handLandmarker = await HandLandmarker.createFromOptions(fileset, makeOptions("CPU"));
+    }
+    if (stream) beginDetection();
+    else setStatus("waiting", "Mô hình AI đã sẵn sàng");
+  } catch (err) {
+    console.error(err);
+    modelError = true;
+    setStatus("error", "Lỗi camera hoặc mô hình");
+    setMessage("Không tải được mô hình AI. Kiểm tra mạng rồi tải lại trang. Camera vẫn có thể bật bình thường.");
+  }
+}
+
+/* ---------- Camera ---------- */
+async function startCamera() {
+  sfx.init(); // phải gọi ngay khi bạn bấm nút thì iPhone mới cho phát âm thanh
+  if (!window.isSecureContext) {
+    setStatus("error", "Lỗi camera hoặc mô hình");
+    setMessage("Trang cần chạy qua HTTPS để dùng camera.");
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setStatus("error", "Lỗi camera hoặc mô hình");
+    setMessage("Trình duyệt này không hỗ trợ camera. Hãy mở bằng Safari.");
+    return;
+  }
+  try {
+    setMessage("Đang xin quyền camera...");
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 720 }, height: { ideal: 1280 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    startBtn.hidden = true;
+    stopBtn.hidden = false;
+    stateMessage();
+    if (handLandmarker) beginDetection();
+    else if (!modelError) setStatus("loading", "Đang tải mô hình AI...");
+  } catch (err) {
+    setStatus("error", "Lỗi camera hoặc mô hình");
+    if (err.name === "NotAllowedError") {
+      setMessage("Bạn đã từ chối quyền camera. Vào Cài đặt > Apps > Safari > Camera, chọn Hỏi hoặc Cho phép, rồi tải lại trang.");
+    } else if (err.name === "NotFoundError") {
+      setMessage("Không tìm thấy camera.");
+    } else if (err.name === "NotReadableError") {
+      setMessage("Camera đang được ứng dụng khác sử dụng.");
+    } else {
+      setMessage("Lỗi camera: " + err.name);
+    }
+  }
+}
+
+function resetEffects() {
+  slots.forEach((s) => {
+    s.tracker.reset();
+    s.info = null;
+    s.landmarks = null;
+    s.lastX = null;
+    s.blue.reset();
+    s.red.reset();
+    s.inf.reset();
+  });
+  purple.reset();
+  domain.reset();
+  captionEl.classList.remove("show");
+}
+
+function stopCamera() {
+  running = false;
+  if (rafId) cancelAnimationFrame(rafId);
+  rafId = null;
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = null;
+  video.srcObject = null;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  resetEffects();
+  handEl.textContent = "Tay: --";
+  gestureEl.textContent = "Cử chỉ: --";
+  startBtn.hidden = false;
+  stopBtn.hidden = true;
+  setMessage("Đã tắt camera.");
+  if (modelError) setStatus("error", "Lỗi camera hoặc mô hình");
+  else if (handLandmarker) setStatus("waiting", "Mô hình AI đã sẵn sàng");
+}
+
+/* ---------- Vòng lặp ---------- */
+function beginDetection() {
+  if (running) return;
+  running = true;
+  lastVideoTime = -1;
+  lastRender = performance.now();
+  setStatus("waiting", "Đang chờ bàn tay");
+  stateMessage();
+  rafId = requestAnimationFrame(loop);
+}
+
+function loop(now) {
+  if (!running) return;
+  if (video.readyState >= 2 && video.videoWidth > 0) {
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+    if (video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      try {
+        handleResult(handLandmarker.detectForVideo(video, performance.now()), now);
+      } catch (err) {
+        console.error(err);
+        running = false;
+        setStatus("error", "Lỗi camera hoặc mô hình");
+        setMessage("Lỗi khi nhận diện bàn tay. Hãy tải lại trang.");
+        return;
+      }
+    }
+    render(now);
+  }
+  rafId = requestAnimationFrame(loop);
+}
+
+// Chia các bàn tay tìm thấy vào 2 ô: ô 0 = bên trái màn hình, ô 1 = bên phải màn hình
+function assignHands(list) {
+  const out = [null, null];
+  if (list.length >= 2) {
+    // canvas bị lật gương: x lớn hơn = nằm bên trái màn hình
+    list.sort((a, b) => b.info.center.x - a.info.center.x);
+    out[0] = list[0];
+    out[1] = list[1];
+  } else if (list.length === 1) {
+    const h = list[0];
+    const cx = h.info.center.x;
+    let best = -1, bd = Infinity;
+    slots.forEach((s, i) => {
+      if (s.lastX !== null) {
+        const d = Math.abs(cx - s.lastX);
+        if (d < bd) { bd = d; best = i; }
+      }
+    });
+    if (best < 0) best = cx > canvas.width / 2 ? 0 : 1;
+    out[best] = h;
+  }
+  return out;
+}
+
+function handleResult(result, now) {
+  const list = [];
+  (result.landmarks || []).slice(0, 2).forEach((lm, i) => {
+    let label = result.handedness?.[i]?.[0]?.categoryName || "";
+    if (SWAP_HANDEDNESS) label = label === "Left" ? "Right" : label === "Right" ? "Left" : label;
+    list.push({ landmarks: lm, info: analyzeHand(lm), label });
+  });
+  const assigned = assignHands(list);
+
+  slots.forEach((slot, i) => {
+    const h = assigned[i];
+    slot.info = h ? h.info : null;
+    slot.landmarks = h ? h.landmarks : null;
+    if (h) slot.lastX = h.info.center.x;
+    const change = slot.tracker.update(h ? h.info.name : null);
+    if (!h && slot.tracker.stable === "none") slot.lastX = null;
+    if (change.changed) onGestureChange(i, change.stable, now);
+  });
+
+  applyEffects(now);
+  updateReadout(list);
+  stateMessage();
+}
+
+// Mỗi lần đổi cử chỉ: hiện tên chiêu + phát âm thanh
+function onGestureChange(i, stable, now) {
+  if (stable === "cross") {
+    if (!domain.active && now >= domainCooldownUntil) {
+      if (domain.start(now, slots[i].info)) sfx.domain();
+    }
+    return;
+  }
+  if (domain.active) return; // đang trong lãnh địa thì không hiện chữ chiêu khác
+  if (stable === "one") { showCaption("蒼", "Xanh — Lapse", 2.2, "blue"); sfx.blue(); }
+  else if (stable === "two") { showCaption("赫", "Đỏ — Reversal", 2.2, "red"); sfx.red(); }
+  else if (stable === "five") { showCaption("無下限", "Vô Hạn — Infinity", 2.2, "inf"); sfx.infinity(); }
+}
+
+function applyEffects(now) {
+  const st = slots.map((s) => s.tracker.stable);
+  const quiet = domain.active; // trong lãnh địa chỉ còn hiệu ứng lãnh địa
+
+  slots.forEach((slot, i) => {
+    const s = st[i];
+    slot.blue.setHand(slot.info);
+    slot.red.setHand(slot.info);
+    slot.inf.setHand(slot.info);
+    slot.blue.setActive(!quiet && s === "one" && !purple.firing);
+    slot.red.setActive(!quiet && s === "two" && !purple.firing);
+    slot.inf.setActive(!quiet && s === "five");
+  });
+  if (domain.active) domain.setHand(slots.find((s) => s.info)?.info);
+
+  // Tím: một tay Xanh (1 ngón) + một tay Đỏ (2 ngón), đưa lại gần nhau
+  let pair = null;
+  const bi = st.indexOf("one"), ri = st.indexOf("two");
+  if (!quiet && bi >= 0 && ri >= 0 && slots[bi].info && slots[ri].info && slots[bi].blue.power > 0.6 && slots[ri].red.power > 0.6) {
+    const b = slots[bi].blue, r = slots[ri].red;
+    pair = {
+      d: Math.hypot(b.x - r.x, b.y - r.y),
+      mx: (b.x + r.x) / 2, my: (b.y + r.y) / 2,
+      unit: (slots[bi].info.palmSize + slots[ri].info.palmSize) / 2
+    };
+  }
+  purple.update(now, pair);
+  const k = purple.pullK;
+  slots.forEach((slot) => {
+    slot.blue.setPull(purple.pull, k);
+    slot.red.setPull(purple.pull, k);
+  });
+}
+
+function updateReadout(list) {
+  if (list.length === 0) {
+    handEl.textContent = "Tay: --";
+    gestureEl.textContent = "Cử chỉ: --";
+    setStatus("waiting", "Đang chờ bàn tay");
+    return;
+  }
+  const names = list.map((h) => (h.label === "Left" ? "Trái (Left)" : h.label === "Right" ? "Phải (Right)" : "?"));
+  handEl.textContent = "Tay: " + names.join(", ");
+  const part = (s) => (s.info ? GESTURE_LABELS[s.info.name] : "--");
+  gestureEl.textContent = `Trái | Phải (theo màn hình): ${part(slots[0])} | ${part(slots[1])}`;
+  setStatus("detected", list.length === 2 ? "Đã phát hiện 2 bàn tay" : "Đã phát hiện bàn tay");
+}
+
+/* ---------- Vẽ ---------- */
+function render(now) {
+  const dt = Math.min((now - lastRender) / 1000, 0.05);
+  lastRender = now;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // lãnh địa vẽ trước (nằm dưới), rồi mới đến bàn tay và các chiêu
+  domain.draw(now, dt);
+
+  const anyEffect = domain.active || slots.some((s) => ["one", "two", "five", "cross"].includes(s.tracker.stable));
+  slots.forEach((slot) => {
+    if (!slot.landmarks) return;
+    ctx.save();
+    ctx.globalAlpha = anyEffect ? 0.4 : 1;
+    drawingUtils.drawConnectors(slot.landmarks, HandLandmarker.HAND_CONNECTIONS, { color: "#00e676", lineWidth: 4 });
+    drawingUtils.drawLandmarks(slot.landmarks, { color: "#ff1744", lineWidth: 2, radius: 4 });
+    ctx.restore();
+  });
+
+  slots.forEach((slot) => {
+    slot.inf.draw(now, dt);
+    slot.blue.draw(now, dt);
+    slot.red.draw(now, dt);
+  });
+  purple.draw(now, dt);
+}
+
+/* ---------- Nút điều khiển ---------- */
+recBtn.addEventListener("click", () => {
+  document.body.classList.add("rec");
+  setTimeout(() => window.scrollTo(0, 0), 50);
+});
+// Chạm 2 lần liên tiếp để thoát chế độ quay
+document.addEventListener("pointerup", () => {
+  if (!document.body.classList.contains("rec")) return;
+  const n = Date.now();
+  if (n - lastTapTime < 350) { document.body.classList.remove("rec"); lastTapTime = 0; }
+  else lastTapTime = n;
+});
+let soundOn = true;
+soundBtn.addEventListener("click", () => {
+  soundOn = !soundOn;
+  sfx.init();
+  sfx.setMuted(!soundOn);
+  soundBtn.textContent = soundOn ? "Âm thanh: bật" : "Âm thanh: tắt";
+});
+startBtn.addEventListener("click", startCamera);
+stopBtn.addEventListener("click", stopCamera);
+loadModel();
