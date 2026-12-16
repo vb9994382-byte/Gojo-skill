@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#05060f">
+  <title>Gojo Skill</title>
+  <link rel="stylesheet" href="style.css?v=5">
+</head>
+<body>
+  <main>
+    <header class="top ui">
+      <h1>Gojo Skill</h1>
+      <div id="status" class="badge loading">Đang tải mô hình AI...</div>
+    </header>
+
+    <div id="stage" class="stage mirror">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="lensLayer"></canvas>
+      <canvas id="overlay"></canvas>
+      <div class="hud"><p id="message">Bấm "Bật camera" để bắt đầu.</p></div>
+      <div id="recDot" class="rec-dot" hidden>● REC</div>
+      <div id="caption" class="caption" aria-live="polite">
+        <div id="capJp" class="jp"></div>
+        <div id="capVi" class="vi"></div>
+      </div>
+    </div>
+
+    <div id="toolbar" class="toolbar">
+      <button id="startBtn" type="button" class="primary">Bật camera</button>
+      <button id="stopBtn" type="button" hidden>Tắt camera</button>
+      <button id="switchBtn" type="button" class="ghost">Cam sau</button>
+      <button id="recordBtn" type="button" class="ghost rec-btn">● Quay</button>
+      <button id="fsBtn" type="button" class="ghost">Toàn màn hình</button>
+      <button id="ratioBtn" type="button" class="ghost">Góc: chuẩn</button>
+      <button id="skelBtn" type="button" class="ghost">Xương: bật</button>
+      <button id="soundBtn" type="button" class="ghost">Âm thanh: bật</button>
+    </div>
+
+    <p id="hand" class="ui">Tay: --</p>
+    <p id="gesture" class="ui">Cử chỉ: --</p>
+
+    <ul class="legend ui">
+      <li><i class="dot blue"></i><b>1 ngón</b>: Xanh, lực hút</li>
+      <li><i class="dot red"></i><b>2 ngón</b>: Đỏ, lực đẩy</li>
+      <li><i class="dot purple"></i><b>Tay Xanh + tay Đỏ</b>: đưa hai tay lại gần nhau để hợp thành Tím</li>
+      <li><i class="dot void"></i><b>Vắt chéo ngón trỏ và ngón giữa</b>: Vô Lượng Không Xứ</li>
+      <li><i class="dot inf"></i><b>5 ngón</b>: Vô Hạn, lá chắn quanh bàn tay</li>
+    </ul>
+
+    <p class="note ui">Bấm "● Quay" để quay video ngay trong trang (có cả âm thanh hiệu ứng), dừng xong sẽ có nút Lưu / Chia sẻ. Nếu máy không quay được, hãy dùng quay màn hình có sẵn của iPhone.</p>
+    <p class="note ui">Toàn màn hình: chạm vào màn hình để hiện / ẩn thanh nút. Ảnh từ camera chỉ được xử lý ngay trên máy bạn, không gửi lên máy chủ. Sản phẩm của người hâm mộ, chỉ dùng giải trí.</p>
+  </main>
+
+  <div id="result" class="result" hidden>
+    <div class="result-box">
+      <video id="resultVideo" controls playsinline></video>
+      <div class="result-actions">
+        <button id="saveBtn" type="button" class="primary">Lưu / Chia sẻ</button>
+        <button id="closeResult" type="button" class="ghost">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js?v=5"></script>
+</body>
+</html>
